@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"pi-chat-gateway/internal/db"
+	"pi-chat-gateway/web"
 )
 
 // fakeStore is a minimal in-memory Store for testing the server handlers.
@@ -50,6 +51,75 @@ func TestStoryContextKeepsAssistantRepliesAndLatestUserMessage(t *testing.T) {
 		if message.Content != expected[i] {
 			t.Errorf("message %d: expected %q, got %q", i, expected[i], message.Content)
 		}
+	}
+}
+
+// TestModeCommand verifies the built-in "mode" chat command: it reports the
+// current context mode, switches between "chat" and "story", and rejects bad
+// input without changing the setting.
+func TestModeCommand(t *testing.T) {
+	store := newFakeStore()
+	s := NewWithConfig(store, nil, Config{Model: "test-model"})
+
+	c := db.Conversation{ID: "c1", Settings: db.Settings{MaxTurns: 12}}
+
+	// Bare "mode" reports the default (chat) and leaves the setting untouched.
+	handled, notice := s.handleTextCommand("default", &c, "mode")
+	if !handled {
+		t.Fatalf("expected mode to be handled as a local command")
+	}
+	if !strings.Contains(notice, "chat") {
+		t.Errorf("expected default mode notice to mention chat, got:\n%s", notice)
+	}
+	if c.Settings.Mode != "" {
+		t.Errorf("expected bare mode to leave the setting untouched, got %q", c.Settings.Mode)
+	}
+
+	// Switch to story.
+	handled, notice = s.handleTextCommand("default", &c, "mode story")
+	if !handled {
+		t.Fatalf("expected mode story to be handled")
+	}
+	if c.Settings.Mode != "story" {
+		t.Fatalf("expected mode to be \"story\", got %q", c.Settings.Mode)
+	}
+	if !strings.Contains(strings.ToLower(notice), "story") {
+		t.Errorf("expected story notice, got:\n%s", notice)
+	}
+
+	// Reported mode now reflects story.
+	_, notice = s.handleTextCommand("default", &c, "mode")
+	if !strings.Contains(notice, "story") {
+		t.Errorf("expected mode report to show story, got:\n%s", notice)
+	}
+
+	// Switch back to chat.
+	handled, _ = s.handleTextCommand("default", &c, "mode chat")
+	if !handled || c.Settings.Mode != "chat" {
+		t.Fatalf("expected mode chat to set \"chat\", got %q (handled=%v)", c.Settings.Mode, handled)
+	}
+
+	// Case-insensitive with surrounding whitespace.
+	handled, _ = s.handleTextCommand("default", &c, "  MODE STORY  ")
+	if !handled || c.Settings.Mode != "story" {
+		t.Fatalf("expected case-insensitive switch to story, got %q", c.Settings.Mode)
+	}
+
+	// Unknown argument -> usage, mode unchanged.
+	handled, notice = s.handleTextCommand("default", &c, "mode banana")
+	if !handled {
+		t.Fatalf("expected mode with a bad argument to be handled")
+	}
+	if c.Settings.Mode != "story" {
+		t.Errorf("expected bad argument to leave mode unchanged, got %q", c.Settings.Mode)
+	}
+	if !strings.Contains(notice, "mode chat") {
+		t.Errorf("expected usage notice, got:\n%s", notice)
+	}
+
+	// Help documents the command.
+	if !strings.Contains(helpText, "`mode chat/story`") {
+		t.Errorf("expected helpText to document the mode command, got:\n%s", helpText)
 	}
 }
 
@@ -610,6 +680,91 @@ func TestVoiceSpeakEndpoint(t *testing.T) {
 
 }
 
+
+// TestLandingHandler verifies the plain-HTTP listener routing: "/" is the
+// Mic/No-Mic chooser, "/app" is the No-Mic chat app, and the HTTPS listener
+// keeps serving the app at "/" directly.
+func TestLandingHandler(t *testing.T) {
+	store := newFakeStore()
+	s := NewWithConfig(store, nil, Config{Model: "test-model", TLSPort: "8443"})
+	landing := s.LandingHandler()
+	app := s.Handler()
+
+	// 1. Landing page at "/" links to /app (No Mic) and preserves the
+	// request host with the TLS port for Mic.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Host = "192.168.1.5:8080"
+	rec := httptest.NewRecorder()
+	landing.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("landing / status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `href="/app"`) {
+		t.Errorf("landing page missing No-Mic link to /app")
+	}
+	if !strings.Contains(body, "https://192.168.1.5:8443/") {
+		t.Errorf("landing page missing Mic link with request host + TLS port, body: %.200s", body)
+	}
+
+	// 2. "/app" serves the chat app (index.html).
+	req = httptest.NewRequest(http.MethodGet, "/app", nil)
+	rec = httptest.NewRecorder()
+	landing.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("landing /app status = %d, want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `id="app"`) {
+		t.Errorf("/app did not serve the chat app")
+	}
+
+	// 3. HTTPS handler still serves the app at "/".
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("https / status = %d, want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `id="app"`) {
+		t.Errorf("https / did not serve the chat app")
+	}
+
+	// 4. No TLS configured -> Mic option disabled, No-Mic still works.
+	sNoTLS := NewWithConfig(store, nil, Config{Model: "test-model"})
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	rec = httptest.NewRecorder()
+	sNoTLS.LandingHandler().ServeHTTP(rec, req)
+	noTLSBody := rec.Body.String()
+	if !strings.Contains(noTLSBody, "disabled") {
+		t.Errorf("expected disabled Mic option when no TLS port configured")
+	}
+	if !strings.Contains(noTLSBody, `href="/app"`) {
+		t.Errorf("expected No-Mic link even when TLS is off")
+	}
+	if got := web.LandingPage(""); len(got) == 0 {
+		t.Errorf("LandingPage(\"\") returned empty body")
+	}
+}
+
+// TestHTTPSURLForHost checks the Mic URL derivation from request host + TLS port.
+func TestHTTPSURLForHost(t *testing.T) {
+	s := NewWithConfig(newFakeStore(), nil, Config{Model: "test-model", TLSPort: "8443"})
+	cases := map[string]string{
+		"192.168.1.5:8080": "https://192.168.1.5:8443/",
+		"192.168.1.5":      "https://192.168.1.5:8443/",
+		"localhost:8080":   "https://localhost:8443/",
+		"":                 "https://localhost:8443/",
+	}
+	for host, want := range cases {
+		if got := s.httpsURLForHost(host); got != want {
+			t.Errorf("httpsURLForHost(%q) = %q, want %q", host, got, want)
+		}
+	}
+	sNoTLS := NewWithConfig(newFakeStore(), nil, Config{Model: "test-model"})
+	if got := sNoTLS.httpsURLForHost("192.168.1.5:8080"); got != "" {
+		t.Errorf("httpsURLForHost with no TLS port = %q, want empty", got)
+	}
+}
 // TestStatusCommand verifies the built-in "status" chat command reports the
 // current voice state/name, the role in use and the voice speed setting.
 func TestStatusCommand(t *testing.T) {

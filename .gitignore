@@ -1,5 +1,6 @@
 # Runtime data and local secrets
 /data/
+/providers.json
 
 # Local build artifacts
 

@@ -3,18 +3,26 @@ package db
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
+
+// DefaultProvidersFilename is the file holding the shared LLM back-end
+// endpoints (base URLs + API keys) when no explicit path is configured. It
+// lives next to the binary — outside the data directory — so it can be copied
+// between machines on its own.
+const DefaultProvidersFilename = "providers.json"
 
 // JSONStore implements Store using flat JSON files on disk.
 //
 // Layout (v2, per-client):
 //
-//	<dir>/providers.json
+//	<providers-path> (defaults to <dir>/providers.json)
 //	<dir>/clients/<client-id>/settings.json
 //	<dir>/clients/<client-id>/system_prompts.json
 //	<dir>/clients/<client-id>/conversations/<id>.json
@@ -26,21 +34,45 @@ import (
 //	<dir>/system_prompts.json
 //	<dir>/conversations/<id>.json
 type JSONStore struct {
-	mu   sync.RWMutex
-	dir  string
-	prov map[string]Provider
+	mu            sync.RWMutex
+	dir           string
+	providersPath string
+	prov          map[string]Provider
+	provModTime   time.Time // mtime of providersPath when prov was last read/written
+	provSize      int64     // size of providersPath when prov was last read/written
 }
 
-// NewJSONStore creates a store rooted at dir, loading existing data.
+// NewJSONStore creates a store rooted at dir, loading existing data. Provider
+// endpoints are kept in <dir>/providers.json (legacy location) — use
+// NewJSONStoreWithProviders to keep them somewhere else, e.g. next to the
+// binary so the file can be copied on its own.
 func NewJSONStore(dir string) (*JSONStore, error) {
+	return NewJSONStoreWithProviders(dir, filepath.Join(dir, DefaultProvidersFilename))
+}
+
+// NewJSONStoreWithProviders creates a store rooted at dir while reading and
+// writing the shared LLM provider list from providersPath. An empty
+// providersPath falls back to <dir>/providers.json.
+//
+// If providersPath does not exist yet but a legacy <dir>/providers.json does,
+// the legacy file is moved to providersPath so existing installs keep their
+// endpoints after the file is relocated outside the data directory.
+func NewJSONStoreWithProviders(dir, providersPath string) (*JSONStore, error) {
+	if strings.TrimSpace(providersPath) == "" {
+		providersPath = filepath.Join(dir, DefaultProvidersFilename)
+	}
 	s := &JSONStore{
-		dir:  dir,
-		prov: make(map[string]Provider),
+		dir:           dir,
+		providersPath: filepath.Clean(providersPath),
+		prov:          make(map[string]Provider),
 	}
 	// Create the root data dir. Per-client conversation dirs are created
 	// lazily (see ensureClientLocked) so the first browser can claim any
 	// legacy v1 data.
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := s.migrateLegacyProviders(); err != nil {
 		return nil, err
 	}
 	if err := s.loadProviders(); err != nil {
@@ -49,11 +81,34 @@ func NewJSONStore(dir string) (*JSONStore, error) {
 	return s, nil
 }
 
+// ProvidersPath returns the file backing the shared provider list.
+func (s *JSONStore) ProvidersPath() string {
+	return s.providersPath
+}
+
+// migrateLegacyProviders moves <dir>/providers.json into the configured
+// providers path when the latter has not been created yet. It is a no-op when
+// both locations are the same or the configured file already exists.
+func (s *JSONStore) migrateLegacyProviders() error {
+	legacy := filepath.Join(s.dir, DefaultProvidersFilename)
+	if filepath.Clean(legacy) == s.providersPath || !fileExists(legacy) || fileExists(s.providersPath) {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(s.providersPath), 0o755); err != nil {
+		return err
+	}
+	if err := moveFile(legacy, s.providersPath); err != nil {
+		return err
+	}
+	log.Printf("[config] moved LLM providers from %s to %s", filepath.Clean(legacy), s.providersPath)
+	return nil
+}
+
 func (s *JSONStore) loadProviders() error {
-	path := filepath.Join(s.dir, "providers.json")
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(s.providersPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			s.provModTime, s.provSize = time.Time{}, 0
 			return nil
 		}
 		return err
@@ -62,10 +117,75 @@ func (s *JSONStore) loadProviders() error {
 	if err := json.Unmarshal(data, &list); err != nil {
 		return err
 	}
+	s.prov = make(map[string]Provider, len(list))
 	for _, p := range list {
 		s.prov[p.ID] = p
 	}
+	s.stampProviders()
 	return nil
+}
+
+// stampProviders records the current file signature so a later
+// syncProvidersLocked can tell whether the file was edited behind our back.
+func (s *JSONStore) stampProviders() {
+	mod, size, err := s.providersFileSignature()
+	if err != nil {
+		return
+	}
+	s.provModTime, s.provSize = mod, size
+}
+
+// providersFileSignature returns the current mtime and size of the providers
+// file. A missing file reports a zero time and size 0.
+func (s *JSONStore) providersFileSignature() (time.Time, int64, error) {
+	info, err := os.Stat(s.providersPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return time.Time{}, 0, nil
+		}
+		return time.Time{}, 0, err
+	}
+	return info.ModTime(), info.Size(), nil
+}
+
+// syncProvidersLocked reloads the provider list from disk when the file
+// changed (e.g. the API key was edited by hand, or a copy was dropped in).
+// This makes hand-editing providers.json take effect without restarting the
+// server. A file that cannot be read or parsed leaves the in-memory list
+// untouched, so a half-written file can never wipe the configured endpoints.
+// Must be called with the write lock held.
+func (s *JSONStore) syncProvidersLocked() {
+	mod, size, err := s.providersFileSignature()
+	if err != nil {
+		log.Printf("[config] providers watch failed: %v", err)
+		return
+	}
+	if mod.Equal(s.provModTime) && size == s.provSize {
+		return
+	}
+	data, err := os.ReadFile(s.providersPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			count := len(s.prov)
+			s.prov = make(map[string]Provider)
+			s.provModTime, s.provSize = time.Time{}, 0
+			log.Printf("[config] %s removed — dropped %d provider(s)", s.providersPath, count)
+			return
+		}
+		log.Printf("[config] providers reload skipped: %v", err)
+		return
+	}
+	var list []Provider
+	if err := json.Unmarshal(data, &list); err != nil {
+		log.Printf("[config] providers reload skipped, invalid JSON in %s: %v", s.providersPath, err)
+		return
+	}
+	s.prov = make(map[string]Provider, len(list))
+	for _, p := range list {
+		s.prov[p.ID] = p
+	}
+	s.provModTime, s.provSize = mod, size
+	log.Printf("[config] reloaded %d provider(s) from %s", len(s.prov), s.providersPath)
 }
 
 func (s *JSONStore) saveProviders() error {
@@ -78,7 +198,16 @@ func (s *JSONStore) saveProviders() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.dir, "providers.json"), data, 0o644)
+	// Make sure the (possibly relocated) providers file has a home — it may
+	// live outside the data dir, e.g. next to the binary.
+	if err := os.MkdirAll(filepath.Dir(s.providersPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(s.providersPath, data, 0o644); err != nil {
+		return err
+	}
+	s.stampProviders()
+	return nil
 }
 
 // --- Client namespacing & legacy migration ---
@@ -482,10 +611,15 @@ func (s *JSONStore) SaveAppSettings(clientID string, settings AppSettings) error
 }
 
 // --- Providers (shared across all clients) ---
+//
+// The provider list is re-read from disk whenever it changes, so editing the
+// API key in providers.json (or copying a new file in) takes effect on the
+// next request instead of requiring a restart.
 
 func (s *JSONStore) ListProviders() ([]Provider, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncProvidersLocked()
 	list := make([]Provider, 0, len(s.prov))
 	for _, p := range s.prov {
 		list = append(list, p)
@@ -495,8 +629,9 @@ func (s *JSONStore) ListProviders() ([]Provider, error) {
 }
 
 func (s *JSONStore) GetProvider(id string) (Provider, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncProvidersLocked()
 	p, ok := s.prov[id]
 	if !ok {
 		return Provider{}, errors.New("provider not found")
@@ -507,6 +642,9 @@ func (s *JSONStore) GetProvider(id string) (Provider, error) {
 func (s *JSONStore) SaveProvider(p Provider) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Pick up hand-edits first so saving one provider does not clobber the
+	// others with stale in-memory copies.
+	s.syncProvidersLocked()
 	s.prov[p.ID] = p
 	return s.saveProviders()
 }
@@ -514,6 +652,7 @@ func (s *JSONStore) SaveProvider(p Provider) error {
 func (s *JSONStore) DeleteProvider(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.syncProvidersLocked()
 	if _, ok := s.prov[id]; !ok {
 		return errors.New("provider not found")
 	}

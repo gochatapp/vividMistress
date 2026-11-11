@@ -191,6 +191,41 @@ func TestChatNoAPIKey(t *testing.T) {
 	}
 }
 
+// TestChatUnauthorizedHintsAtAPIKey verifies that a 401 from the upstream
+// produces an error that names the provider and points at providers.json,
+// instead of a bare "Unauthorized".
+func TestChatUnauthorizedHintsAtAPIKey(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(`{"error":"Unauthorized"}`))
+	}))
+	defer upstream.Close()
+
+	client := NewClient()
+
+	// Stale key -> hint mentions the rejected key.
+	_, err := client.Chat(context.Background(), db.Provider{ID: "t", Name: "VIvid1", BaseURL: upstream.URL, Type: "ollama", APIKey: "old-key"}, "llama3", "", []db.Message{{Role: "user", Content: "hi"}}, 6)
+	if err == nil {
+		t.Fatal("expected an error for a 401 response")
+	}
+	if !strings.Contains(err.Error(), "upstream returned 401") {
+		t.Errorf("expected status in error, got %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "VIvid1") || !strings.Contains(err.Error(), "providers.json") {
+		t.Errorf("expected the 401 error to point at the provider config, got %q", err.Error())
+	}
+
+	// Missing key -> hint says no key is configured.
+	_, err = client.Chat(context.Background(), db.Provider{ID: "t", Name: "Local", BaseURL: upstream.URL, Type: "ollama"}, "llama3", "", []db.Message{{Role: "user", Content: "hi"}}, 6)
+	if err == nil {
+		t.Fatal("expected an error for a 401 response")
+	}
+	if !strings.Contains(err.Error(), "no api_key configured") {
+		t.Errorf("expected a missing-key hint, got %q", err.Error())
+	}
+}
+
 // TestNormalizeBaseURL verifies that bare hostnames get http:// prepended
 // and that URLs with a scheme are left unchanged.
 func TestNormalizeBaseURL(t *testing.T) {

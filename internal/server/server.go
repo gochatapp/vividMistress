@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,15 +35,18 @@ const DefaultRolesDir = "roles"
 
 // Config carries back-end-only configuration (no UI for any of this).
 type Config struct {
-	RolesDir string // folder containing role .txt files (DefaultRolesDir)
-	Model    string // default model to use (DefaultModel)
+	RolesDir      string // folder containing role .txt files (DefaultRolesDir)
+	Model         string // default model to use (DefaultModel)
+	ProvidersPath string // JSON file holding the shared LLM endpoints (DefaultProvidersFilename)
+	TLSPort       string // HTTPS port advertised by the HTTP landing page ("8443"); empty = Mic disabled
 }
 
 // DefaultConfig returns the stock Vivid Mistress configuration.
 func DefaultConfig() Config {
 	return Config{
-		RolesDir: DefaultRolesDir,
-		Model:    DefaultModel,
+		RolesDir:      DefaultRolesDir,
+		Model:         DefaultModel,
+		ProvidersPath: db.DefaultProvidersFilename,
 	}
 }
 
@@ -72,6 +76,9 @@ func NewWithConfig(store db.Store, llmClient *llm.Client, cfg Config) *Server {
 	}
 	if strings.TrimSpace(cfg.Model) == "" {
 		cfg.Model = DefaultModel
+	}
+	if strings.TrimSpace(cfg.ProvidersPath) == "" {
+		cfg.ProvidersPath = db.DefaultProvidersFilename
 	}
 	s := &Server{
 		store: store,
@@ -109,15 +116,72 @@ func NewWithConfig(store db.Store, llmClient *llm.Client, cfg Config) *Server {
 	return s
 }
 
-// Handler returns the root http.Handler (serves embedded static + API).
+// Handler returns the root http.Handler for the HTTPS listener (the chat
+// app itself, served at "/" exactly as before).
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			s.mux.ServeHTTP(w, r)
 			return
 		}
+		if r.URL.Path == "/app" || strings.HasPrefix(r.URL.Path, "/app/") {
+			// Chat app lives at /app on the HTTP listener; serve index.html.
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write(web.AppPage())
+			return
+		}
 		web.ServeStatic(w, r)
 	})
+}
+
+// LandingHandler returns the http.Handler for the plain-HTTP listener:
+// "/" (and only "/") is the Mic/No-Mic chooser, "/app" is the No-Mic chat
+// app, and /api/* keeps working everywhere.
+func (s *Server) LandingHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == "/" || r.URL.Path == "" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write(web.LandingPage(s.httpsURLForHost(r.Host)))
+			return
+		}
+		if r.URL.Path == "/app" || strings.HasPrefix(r.URL.Path, "/app/") {
+			// No-Mic chat app lives at /app on the HTTP listener.
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write(web.AppPage())
+			return
+		}
+		web.ServeStatic(w, r)
+	})
+}
+
+// httpsURLForHost builds the Mic (HTTPS) URL from the request's host,
+// swapping in the configured TLS port. Returns "" when no TLS port is
+// configured, in which case the landing page renders Mic as disabled.
+func (s *Server) httpsURLForHost(host string) string {
+	port := strings.TrimSpace(s.cfg.TLSPort)
+	if port == "" {
+		return ""
+	}
+	port = strings.TrimPrefix(port, ":")
+	if port == "" {
+		return ""
+	}
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return "https://localhost:" + port + "/"
+	}
+	if hh, _, err := net.SplitHostPort(h); err == nil {
+		h = hh
+	}
+	h = strings.Trim(h, "[]")
+	if h == "" {
+		h = "localhost"
+	}
+	return "https://" + h + ":" + port + "/"
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -302,6 +366,15 @@ func (s *Server) formatModelList() string {
 	return b.String()
 }
 
+// providersPath returns the providers file path used in user-facing messages,
+// falling back to the stock file name when unset.
+func (s *Server) providersPath() string {
+	if strings.TrimSpace(s.cfg.ProvidersPath) == "" {
+		return db.DefaultProvidersFilename
+	}
+	return s.cfg.ProvidersPath
+}
+
 // defaultProvider returns the single back-end provider. If the conversation
 // references a provider that no longer exists it falls back to any available
 // provider, so old data keeps working.
@@ -316,7 +389,7 @@ func (s *Server) providerFor(c *db.Conversation) (db.Provider, error) {
 		return db.Provider{}, err
 	}
 	if len(all) == 0 {
-		return db.Provider{}, fmt.Errorf("no Ollama provider configured — add your base URL and API key to data/providers.json")
+		return db.Provider{}, fmt.Errorf("no Ollama provider configured — add your base URL and API key to %s", s.providersPath())
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
 	return all[0], nil
@@ -335,7 +408,7 @@ func (s *Server) modelFor(c *db.Conversation) string {
 }
 
 // ensureProvider creates a default Ollama provider entry when none exist so
-// the app works out of the box (add the API key to data/providers.json).
+// the app works out of the box (add the API key to the providers file).
 func (s *Server) ensureProvider() {
 	all, err := s.store.ListProviders()
 	if err != nil {
@@ -355,7 +428,7 @@ func (s *Server) ensureProvider() {
 		log.Printf("[config] failed to save default provider: %v", err)
 		return
 	}
-	log.Printf("[config] created default Ollama provider (https://api.ollama.com) — add your API key to data/providers.json")
+	log.Printf("[config] created default Ollama provider (https://api.ollama.com) — add your API key to %s", s.providersPath())
 }
 
 // ensureConversationDefaults fills a single-chat conversation with the
@@ -395,6 +468,8 @@ const helpText = "**Commands:**\n" +
 	"`status` – show current status: voice, role, model, speed, delay, buttons\n" +
 	"`role` – list the available roles (numbered)\n" +
 	"`role [n]` – switch to that role, e.g. `role 2`\n" +
+	"`mode` – show the current context mode (chat or story)\n" +
+	"`mode chat/story` – chat sends both sides; story sends only the assistant replies + your latest message\n" +
 	"`model` – list the available models (numbered)\n" +
 	"`model [n]` – switch to that model, e.g. `model 1`\n" +
 	"`voice` – list the voices (numbered)\n" +
@@ -456,6 +531,21 @@ func (s *Server) handleTextCommand(clientID string, c *db.Conversation, msg stri
 			}
 		}
 		return true, "Usage: model [n]. Run \"model\" to list the available models."
+	case lower == "mode":
+		return true, "Context mode: " + modeLabel(c.Settings.Mode) + "\n\nSwitch with:  mode chat  |  mode story"
+	case strings.HasPrefix(lower, "mode "):
+		arg := strings.TrimSpace(lower[len("mode "):])
+		switch arg {
+		case "chat":
+			c.Settings.Mode = "chat"
+			log.Printf("[command] mode switched to %q", c.Settings.Mode)
+			return true, "Mode switched to \"chat\" — both sides of the conversation are sent."
+		case "story":
+			c.Settings.Mode = "story"
+			log.Printf("[command] mode switched to %q", c.Settings.Mode)
+			return true, "Mode switched to \"story\" — only the assistant replies and your latest message are sent."
+		}
+		return true, "Usage: mode chat  |  mode story"
 	case lower == "voice":
 		return true, formatVoiceList()
 	case strings.HasPrefix(lower, "voice "):
@@ -539,7 +629,19 @@ func (s *Server) formatStatus(clientID string, c *db.Conversation) string {
 	fmt.Fprintf(&b, "  **Role:** %s\n", roleName)
 	fmt.Fprintf(&b, "  **Voice speed:** %d (%.1fx)\n", speed, 1+float64(speed)/10)
 	fmt.Fprintf(&b, "  **Model:** %s\n", s.modelFor(c))
+	fmt.Fprintf(&b, "  **Mode:** %s\n", modeLabel(c.Settings.Mode))
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// modeLabel renders the conversation context mode for the "status" and "mode"
+// commands. An empty value behaves as the default "chat" mode (both sides of
+// the conversation are sent); "story" sends only the assistant replies plus
+// the latest user message.
+func modeLabel(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "story") {
+		return "story"
+	}
+	return "chat"
 }
 
 // handleSession returns (creating if needed) the single always-on chat used
@@ -1460,8 +1562,10 @@ func Run(addr string, store db.Store, llmClient *llm.Client) error {
 	return RunWithConfig(addr, store, llmClient, DefaultConfig())
 }
 
-// RunWithConfig starts the HTTP server on addr with the given back-end config.
+// RunWithConfig starts the plain-HTTP server on addr with the given
+// back-end config. The HTTP listener serves the Mic/No-Mic landing page at
+// "/" and the No-Mic chat app at "/app".
 func RunWithConfig(addr string, store db.Store, llmClient *llm.Client, cfg Config) error {
 	s := NewWithConfig(store, llmClient, cfg)
-	return http.ListenAndServe(addr, logMiddleware(s.Handler()))
+	return http.ListenAndServe(addr, logMiddleware(s.LandingHandler()))
 }

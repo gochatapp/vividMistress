@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestJSONStoreClientIsolation(t *testing.T) {
@@ -153,5 +154,166 @@ func TestJSONStoreLegacyMigration(t *testing.T) {
 	convs2, _ := store.ListConversations("second_client")
 	if len(convs2) != 0 {
 		t.Fatalf("expected second_client to have 0 conversations, got %d", len(convs2))
+	}
+}
+func TestJSONStoreProvidersOutsideDataDir(t *testing.T) {
+	root, err := os.MkdirTemp("", "jsonstore_providers_test_*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(root)
+
+	dataDir := filepath.Join(root, "data")
+	providersPath := filepath.Join(root, DefaultProvidersFilename)
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatalf("failed to create data dir: %v", err)
+	}
+
+	// Seed the legacy in-data-dir location with an existing endpoint.
+	legacy := filepath.Join(dataDir, DefaultProvidersFilename)
+	legacyJSON := `[{"id":"p1","name":"Legacy Rig","base_url":"http://192.168.1.50:11434","type":"ollama","api_key":"secret"}]`
+	if err := os.WriteFile(legacy, []byte(legacyJSON), 0o644); err != nil {
+		t.Fatalf("failed to write legacy providers file: %v", err)
+	}
+
+	store, err := NewJSONStoreWithProviders(dataDir, providersPath)
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	if got := store.ProvidersPath(); got != filepath.Clean(providersPath) {
+		t.Fatalf("expected providers path %s, got %s", providersPath, got)
+	}
+
+	// The legacy file is moved out of the data dir into the configured path.
+	if fileExists(legacy) {
+		t.Fatalf("expected legacy %s to be moved away", legacy)
+	}
+	if !fileExists(providersPath) {
+		t.Fatalf("expected providers at %s", providersPath)
+	}
+	all, err := store.ListProviders()
+	if err != nil {
+		t.Fatalf("failed to list providers: %v", err)
+	}
+	if len(all) != 1 || all[0].ID != "p1" || all[0].APIKey != "secret" {
+		t.Fatalf("expected migrated provider p1, got %+v", all)
+	}
+
+	// New providers are written to the relocated file, not the data dir.
+	if err := store.SaveProvider(Provider{ID: "p2", Name: "Local Rig", BaseURL: "http://localhost:11434", Type: "ollama"}); err != nil {
+		t.Fatalf("failed to save provider: %v", err)
+	}
+	if fileExists(filepath.Join(dataDir, DefaultProvidersFilename)) {
+		t.Fatalf("expected no providers file inside the data dir")
+	}
+
+	// A fresh store pointed at the same file sees both providers.
+	reopened, err := NewJSONStoreWithProviders(dataDir, providersPath)
+	if err != nil {
+		t.Fatalf("failed to reopen store: %v", err)
+	}
+	all, err = reopened.ListProviders()
+	if err != nil {
+		t.Fatalf("failed to list providers after reopen: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("expected 2 providers after reopen, got %+v", all)
+	}
+}
+
+func TestJSONStoreDefaultProvidersPath(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "jsonstore_defaultprov_test_*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// An empty path (and the legacy constructor) keeps the file in the data dir.
+	store, err := NewJSONStoreWithProviders(tmpDir, "")
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	if want := filepath.Join(tmpDir, DefaultProvidersFilename); store.ProvidersPath() != want {
+		t.Fatalf("expected providers path %s, got %s", want, store.ProvidersPath())
+	}
+	if err := store.SaveProvider(Provider{ID: "p1", Name: "P", BaseURL: "http://localhost:11434", Type: "ollama"}); err != nil {
+		t.Fatalf("failed to save provider: %v", err)
+	}
+	legacyStore, err := NewJSONStore(tmpDir)
+	if err != nil {
+		t.Fatalf("failed to create legacy-layout store: %v", err)
+	}
+	all, err := legacyStore.ListProviders()
+	if err != nil {
+		t.Fatalf("failed to list providers: %v", err)
+	}
+	if len(all) != 1 || all[0].ID != "p1" {
+		t.Fatalf("expected legacy layout to find provider p1, got %+v", all)
+	}
+}
+
+func TestJSONStoreProvidersReloadFromDisk(t *testing.T) {
+	root, err := os.MkdirTemp("", "jsonstore_reload_test_*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(root)
+
+	dataDir := filepath.Join(root, "data")
+	providersPath := filepath.Join(root, DefaultProvidersFilename)
+	write := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(providersPath, []byte(content), 0o644); err != nil {
+			t.Fatalf("failed to write providers file: %v", err)
+		}
+		// Ensure a fresh mtime even on filesystems with coarse timestamps.
+		future := time.Now().Add(time.Second)
+		if err := os.Chtimes(providersPath, future, future); err != nil {
+			t.Fatalf("failed to touch providers file: %v", err)
+		}
+	}
+
+	write(`[{"id":"p1","name":"Rig","base_url":"http://localhost:11434","type":"ollama","api_key":"old"}]`)
+	store, err := NewJSONStoreWithProviders(dataDir, providersPath)
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+
+	// A hand-edited key must be picked up without restarting the server.
+	write(`[{"id":"p1","name":"Rig","base_url":"http://localhost:11434","type":"ollama","api_key":"new"}]`)
+	p, err := store.GetProvider("p1")
+	if err != nil {
+		t.Fatalf("failed to get provider: %v", err)
+	}
+	if p.APIKey != "new" {
+		t.Fatalf("expected reloaded key \"new\", got %q", p.APIKey)
+	}
+
+	// A half-written (invalid) file must not wipe the in-memory providers.
+	write(`[{"id":"p1","name":"Rig",`)
+	p, err = store.GetProvider("p1")
+	if err != nil {
+		t.Fatalf("expected providers to survive an invalid file, got %v", err)
+	}
+	if p.APIKey != "new" {
+		t.Fatalf("expected key to stay \"new\", got %q", p.APIKey)
+	}
+
+	// Saving one provider merges onto the file instead of clobbering it.
+	write(`[{"id":"p1","name":"Rig","base_url":"http://localhost:11434","type":"ollama","api_key":"new"},{"id":"p2","name":"Cloud","base_url":"https://api.ollama.com","type":"ollama","api_key":"cloud"}]`)
+	if err := store.SaveProvider(Provider{ID: "p3", Name: "Third", BaseURL: "http://localhost:1234", Type: "llamacpp"}); err != nil {
+		t.Fatalf("failed to save provider: %v", err)
+	}
+	all, err := store.ListProviders()
+	if err != nil {
+		t.Fatalf("failed to list providers: %v", err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("expected 3 providers after merge, got %+v", all)
+	}
+	for _, got := range all {
+		if got.ID == "p2" && got.APIKey != "cloud" {
+			t.Fatalf("expected hand-added provider p2 to survive the save, got %+v", got)
+		}
 	}
 }

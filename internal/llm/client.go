@@ -57,6 +57,19 @@ func applyAuth(req *http.Request, p db.Provider) {
 	}
 }
 
+// authHint explains a rejected credential. A 401 from an online Ollama
+// endpoint nearly always means the stored api_key is stale, revoked or
+// missing, so point the user at the provider entry that needs fixing.
+func authHint(status int, p db.Provider) string {
+	if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return ""
+	}
+	if strings.TrimSpace(p.APIKey) == "" {
+		return fmt.Sprintf(" (provider %q has no api_key configured — add it to your providers.json)", p.Name)
+	}
+	return fmt.Sprintf(" (the api_key stored for provider %q was rejected — refresh it in your providers.json; the key may have been rotated or revoked)", p.Name)
+}
+
 // normalizeBaseURL ensures the provider base URL has a scheme. If the user
 // entered a bare hostname (e.g. "Vivid1" or "192.168.1.50:11434"), we prepend
 // "http://" so the request can be constructed.
@@ -95,7 +108,7 @@ func (c *Client) ListModels(ctx context.Context, p db.Provider) ([]ModelInfo, er
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("model discovery returned %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("model discovery returned %d: %s%s", resp.StatusCode, string(body), authHint(resp.StatusCode, p))
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -218,7 +231,7 @@ func (c *Client) Chat(ctx context.Context, p db.Provider, model string, systemPr
 	c.dump(stamp, "response.raw", respBody)
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("upstream returned %d: %s", resp.StatusCode, string(respBody))
+		return "", fmt.Errorf("upstream returned %d: %s%s", resp.StatusCode, string(respBody), authHint(resp.StatusCode, p))
 	}
 
 	switch p.Type {
@@ -329,7 +342,7 @@ func (c *Client) GenerateSuggestions(ctx context.Context, p db.Provider, model s
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("suggestion request returned %d: %s", resp.StatusCode, string(respBody))
+		return nil, fmt.Errorf("suggestion request returned %d: %s%s", resp.StatusCode, string(respBody), authHint(resp.StatusCode, p))
 	}
 
 	var rawContent string

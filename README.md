@@ -102,6 +102,7 @@ All 12 platform combinations are covered by the `executables/build_all.bat` and 
 |------------|-------------|------------------------------------------------------|
 | `-addr`    | `:8080`     | HTTP listen address                                  |
 | `-data`    | `./data`    | Data directory for JSON storage                      |
+| `-providers`| `providers.json` | JSON file with the shared LLM endpoints (base URLs + API keys) |
 | `-roles`   | `roles`     | Directory containing role `.txt` files               |
 | `-model`   | `gemma4:31b` | Default Ollama model name                           |
 | `-llm-dump`| *(empty)*   | If set, directory where raw LLM requests/responses are dumped |
@@ -149,8 +150,8 @@ Just running `./server` with no flags starts **both**: HTTP on `:8080` and HTTPS
 ## Data Storage Layout
 
 ```
+providers.json                              # LLM backend endpoints (shared) — next to the binary
 data/
-├── providers.json                          # LLM backend endpoints (shared)
 └── clients/
     └── <client-id>/
         ├── settings.json                   # Per-browser app settings
@@ -159,7 +160,13 @@ data/
             └── <conversation-id>.json      # One file per chat thread
 ```
 
-A default Ollama provider pointing at `https://api.ollama.com` is created on first run with an empty API key — add your key to `data/providers.json` for online Ollama, or point `base_url` at a local instance (no key needed).
+The provider list (base URLs + API keys) is kept **outside** the data directory as `providers.json` next to the binary, so it can be copied to another machine on its own — the file is git-ignored because it holds API keys. Point `-providers` at a different path if you keep it elsewhere. Older installs that still have `data/providers.json` are migrated automatically (the file is moved) on first start.
+
+The file is **re-read whenever it changes**, so you can edit or replace `providers.json` while the server is running (`[config] reloaded N provider(s) from providers.json` appears in the log) — no restart needed. A malformed file (e.g. half-written, or a single object instead of an array) is ignored and the previous endpoints stay in use.
+
+> **`upstream returned 401` / `{"error":"Unauthorized"}`** means the API key in `providers.json` was rejected, not that the model or URL is wrong. Note that an expired Ollama key can still list models (`/api/tags`) while chat (`/api/chat`) fails, so a working model list does not prove the key is valid. Paste a fresh key into `providers.json`; it is picked up on the next message.
+
+A default Ollama provider pointing at `https://api.ollama.com` is created on first run with an empty API key — add your key to `providers.json` for online Ollama, or point `base_url` at a local instance (no key needed).
 
 ---
 
