@@ -352,3 +352,28 @@ func TestListModelsSendsAPIKey(t *testing.T) {
 		t.Errorf("expected Authorization header 'Bearer sk-test-1234', got %q", gotAuth)
 	}
 }
+
+func TestListModelsReadsCompatibleModelList(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("expected /v1/models, got %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"gemma4:31b"},{"model":"other-model"}]}`))
+	}))
+	defer upstream.Close()
+
+	provider := db.Provider{
+		ID:      "local",
+		Name:    "Local Gemma4",
+		BaseURL: upstream.URL,
+		Type:    "llamacpp",
+	}
+	models, err := NewClient().ListModels(context.Background(), provider)
+	if err != nil {
+		t.Fatalf("ListModels failed: %v", err)
+	}
+	if len(models) != 2 || models[0].Name != "gemma4:31b" || models[1].Name != "other-model" {
+		t.Fatalf("expected compatible model names, got %+v", models)
+	}
+}

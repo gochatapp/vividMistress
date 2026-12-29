@@ -133,14 +133,36 @@ func (c *Client) ListModels(ctx context.Context, p db.Provider) ([]ModelInfo, er
 	default:
 		var list struct {
 			Data []struct {
-				ID string `json:"id"`
+				ID   string `json:"id"`
+				Name string `json:"name"`
 			} `json:"data"`
+			Models []struct {
+				Name  string `json:"name"`
+				Model string `json:"model"`
+			} `json:"models"`
 		}
 		if err := json.Unmarshal(body, &list); err != nil {
 			return nil, err
 		}
 		for _, m := range list.Data {
-			models = append(models, ModelInfo{Name: m.ID})
+			name := m.ID
+			if name == "" {
+				name = m.Name
+			}
+			if name != "" {
+				models = append(models, ModelInfo{Name: name})
+			}
+		}
+		if len(models) == 0 {
+			for _, m := range list.Models {
+				name := m.Name
+				if name == "" {
+					name = m.Model
+				}
+				if name != "" {
+					models = append(models, ModelInfo{Name: name})
+				}
+			}
 		}
 	}
 	sort.Slice(models, func(i, j int) bool {

@@ -235,7 +235,7 @@ func (s *Server) loadRoles() ([]Role, error) {
 		if !strings.EqualFold(filepath.Ext(name), ".txt") {
 			continue
 		}
-		// models.txt lists available LLM models — not a role prompt.
+		// A legacy models.txt file is not a role prompt.
 		if strings.EqualFold(name, "models.txt") {
 			continue
 		}
@@ -254,36 +254,6 @@ func (s *Server) loadRoles() ([]Role, error) {
 		return strings.ToLower(roles[i].Name) < strings.ToLower(roles[j].Name)
 	})
 	return roles, nil
-}
-
-// loadModels reads the list of available LLM model names from models.txt
-// in the configured roles directory. Each non-empty, non-comment line is a
-// model name (e.g. "gemma4:31b"). Returns a single-entry default list when
-// the file is missing or empty so the app still works out of the box.
-func (s *Server) loadModels() ([]string, error) {
-	dir := strings.TrimSpace(s.cfg.RolesDir)
-	if dir == "" {
-		dir = DefaultRolesDir
-	}
-	data, err := os.ReadFile(filepath.Join(dir, "models.txt"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return []string{DefaultModel}, nil
-		}
-		return nil, err
-	}
-	var models []string
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		models = append(models, line)
-	}
-	if len(models) == 0 {
-		return []string{DefaultModel}, nil
-	}
-	return models, nil
 }
 
 // roleList finds the loaded role by name (case-insensitive).
@@ -349,12 +319,29 @@ func (s *Server) formatRoleList() string {
 	return b.String()
 }
 
-// formatModelList renders the numbered model listing used by the "model"
-// command, e.g. "1) gemma4:31b", "2) gpt-oss:120b", ...
-func (s *Server) formatModelList() string {
-	models, err := s.loadModels()
+// loadModels fetches the available models from the provider used by the
+// conversation.
+func (s *Server) loadModels(ctx context.Context, c *db.Conversation) ([]string, error) {
+	p, err := s.providerFor(c)
 	if err != nil {
-		return "No models available: " + err.Error()
+		return nil, err
+	}
+	modelInfo, err := s.llm.ListModels(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	models := make([]string, 0, len(modelInfo))
+	for _, model := range modelInfo {
+		models = append(models, model.Name)
+	}
+	return models, nil
+}
+
+// formatModelList renders the numbered provider model listing used by the
+// "model" command.
+func (s *Server) formatModelList(models []string) string {
+	if len(models) == 0 {
+		return "No models available from the configured provider."
 	}
 	var b strings.Builder
 	for i, m := range models {
@@ -483,10 +470,10 @@ const helpText = "**Commands:**\n" +
 	"`voice on/off` – turn spoken (mp3) replies on or off\n" +
 	"`text on/off` – show or hide the reply text on screen (voice and buttons keep working)"
 
-// handleTextCommand recognises built-in chat commands (help / status / role /
-// speed / clear). Commands are handled locally and are never sent to the LLM.
+// handleTextCommand recognises built-in chat commands. They are never sent to
+// the LLM; model discovery queries the configured provider directly.
 // The caller persists the conversation when a command returns handled=true.
-func (s *Server) handleTextCommand(clientID string, c *db.Conversation, msg string) (bool, string) {
+func (s *Server) handleTextCommand(ctx context.Context, clientID string, c *db.Conversation, msg string) (bool, string) {
 	lower := strings.ToLower(strings.TrimSpace(msg))
 	switch {
 	case lower == "help":
@@ -513,12 +500,20 @@ func (s *Server) handleTextCommand(clientID string, c *db.Conversation, msg stri
 		}
 		return true, "Usage: role [n]. Run \"role\" to list the available roles."
 	case lower == "model":
-		return true, "Available models:\n" + s.formatModelList() + "\n\nSwitch with:  model [n]"
+		modelCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		models, err := s.loadModels(modelCtx, c)
+		if err != nil {
+			return true, "No models available: " + err.Error()
+		}
+		return true, "Available models:\n" + s.formatModelList(models) + "\n\nSwitch with:  model [n]"
 	case strings.HasPrefix(lower, "model "):
 		fields := strings.Fields(msg)
 		if len(fields) == 2 {
 			if n, err := strconv.Atoi(fields[1]); err == nil {
-				models, lerr := s.loadModels()
+				modelCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				models, lerr := s.loadModels(modelCtx, c)
 				if lerr != nil {
 					return true, "No models available: " + lerr.Error()
 				}
@@ -527,7 +522,7 @@ func (s *Server) handleTextCommand(clientID string, c *db.Conversation, msg stri
 					log.Printf("[command] model switched to %q", c.Settings.Model)
 					return true, fmt.Sprintf("Model switched to %q.", c.Settings.Model)
 				}
-				return true, fmt.Sprintf("No model number %d. Available models:\n%s", n, s.formatModelList())
+				return true, fmt.Sprintf("No model number %d. Available models:\n%s", n, s.formatModelList(models))
 			}
 		}
 		return true, "Usage: model [n]. Run \"model\" to list the available models."
@@ -1210,7 +1205,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	// Built-in text commands (help / status / role / speed / clear) are handled
 	// locally and are never sent to the LLM.
-	if handled, notice := s.handleTextCommand(clientID, &c, msg); handled {
+	if handled, notice := s.handleTextCommand(r.Context(), clientID, &c, msg); handled {
 		if err := s.store.SaveConversation(clientID, c); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return

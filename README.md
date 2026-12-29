@@ -180,6 +180,8 @@ Type these directly in the chat. They are handled locally and never sent to the 
 | `status`        | Show current voice, role, speed, delay, buttons, listen     |
 | `role`          | List available roles                                         |
 | `role [n]`      | Switch to that role (e.g. `role 2`)                          |
+| `model`         | List models currently served by this conversation's provider |
+| `model [n]`     | Switch to a listed model                                     |
 | `voice`         | List available voices                                        |
 | `voice [n]`     | Switch to that voice (e.g. `voice 5`)                        |
 | `speed [n]`     | Set voice speed 1–9 (3 = 1.3x, 5 = 1.5x; default 3)         |

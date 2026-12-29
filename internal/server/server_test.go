@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"pi-chat-gateway/internal/db"
+	"pi-chat-gateway/internal/llm"
 	"pi-chat-gateway/web"
 )
 
@@ -64,7 +66,7 @@ func TestModeCommand(t *testing.T) {
 	c := db.Conversation{ID: "c1", Settings: db.Settings{MaxTurns: 12}}
 
 	// Bare "mode" reports the default (chat) and leaves the setting untouched.
-	handled, notice := s.handleTextCommand("default", &c, "mode")
+	handled, notice := s.handleTextCommand(context.Background(), "default", &c, "mode")
 	if !handled {
 		t.Fatalf("expected mode to be handled as a local command")
 	}
@@ -76,7 +78,7 @@ func TestModeCommand(t *testing.T) {
 	}
 
 	// Switch to story.
-	handled, notice = s.handleTextCommand("default", &c, "mode story")
+	handled, notice = s.handleTextCommand(context.Background(), "default", &c, "mode story")
 	if !handled {
 		t.Fatalf("expected mode story to be handled")
 	}
@@ -88,25 +90,25 @@ func TestModeCommand(t *testing.T) {
 	}
 
 	// Reported mode now reflects story.
-	_, notice = s.handleTextCommand("default", &c, "mode")
+	_, notice = s.handleTextCommand(context.Background(), "default", &c, "mode")
 	if !strings.Contains(notice, "story") {
 		t.Errorf("expected mode report to show story, got:\n%s", notice)
 	}
 
 	// Switch back to chat.
-	handled, _ = s.handleTextCommand("default", &c, "mode chat")
+	handled, _ = s.handleTextCommand(context.Background(), "default", &c, "mode chat")
 	if !handled || c.Settings.Mode != "chat" {
 		t.Fatalf("expected mode chat to set \"chat\", got %q (handled=%v)", c.Settings.Mode, handled)
 	}
 
 	// Case-insensitive with surrounding whitespace.
-	handled, _ = s.handleTextCommand("default", &c, "  MODE STORY  ")
+	handled, _ = s.handleTextCommand(context.Background(), "default", &c, "  MODE STORY  ")
 	if !handled || c.Settings.Mode != "story" {
 		t.Fatalf("expected case-insensitive switch to story, got %q", c.Settings.Mode)
 	}
 
 	// Unknown argument -> usage, mode unchanged.
-	handled, notice = s.handleTextCommand("default", &c, "mode banana")
+	handled, notice = s.handleTextCommand(context.Background(), "default", &c, "mode banana")
 	if !handled {
 		t.Fatalf("expected mode with a bad argument to be handled")
 	}
@@ -120,6 +122,43 @@ func TestModeCommand(t *testing.T) {
 	// Help documents the command.
 	if !strings.Contains(helpText, "`mode chat/story`") {
 		t.Errorf("expected helpText to document the mode command, got:\n%s", helpText)
+	}
+}
+
+func TestModelCommandUsesModelsFromConversationProvider(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("expected /v1/models, got %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"live-model"}]}`))
+	}))
+	defer upstream.Close()
+
+	store := newFakeStore()
+	store.providers["local"] = db.Provider{
+		ID:      "local",
+		Name:    "Local",
+		BaseURL: upstream.URL,
+		Type:    "llamacpp",
+	}
+	rolesDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rolesDir, "models.txt"), []byte("stale-model\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewWithConfig(store, llm.NewClient(), Config{RolesDir: rolesDir})
+	c := db.Conversation{Settings: db.Settings{ProviderID: "local"}}
+
+	handled, notice := s.handleTextCommand(context.Background(), "default", &c, "model")
+	if !handled {
+		t.Fatal("expected model command to be handled")
+	}
+	if !strings.Contains(notice, "1) live-model") || strings.Contains(notice, "stale-model") {
+		t.Fatalf("expected live provider models only, got:\n%s", notice)
+	}
+
+	handled, notice = s.handleTextCommand(context.Background(), "default", &c, "model 1")
+	if !handled || c.Settings.Model != "live-model" {
+		t.Fatalf("expected model 1 to select live-model, got %q (handled=%v, notice=%s)", c.Settings.Model, handled, notice)
 	}
 }
 
@@ -680,7 +719,6 @@ func TestVoiceSpeakEndpoint(t *testing.T) {
 
 }
 
-
 // TestLandingHandler verifies the plain-HTTP listener routing: "/" is the
 // Mic/No-Mic chooser, "/app" is the No-Mic chat app, and the HTTPS listener
 // keeps serving the app at "/" directly.
@@ -765,6 +803,7 @@ func TestHTTPSURLForHost(t *testing.T) {
 		t.Errorf("httpsURLForHost with no TLS port = %q, want empty", got)
 	}
 }
+
 // TestStatusCommand verifies the built-in "status" chat command reports the
 // current voice state/name, the role in use and the voice speed setting.
 func TestStatusCommand(t *testing.T) {
@@ -790,7 +829,7 @@ func TestStatusCommand(t *testing.T) {
 		},
 	}
 
-	handled, notice := s.handleTextCommand("default", &c, "status")
+	handled, notice := s.handleTextCommand(context.Background(), "default", &c, "status")
 	if !handled {
 		t.Fatalf("expected status to be handled as a local command")
 	}
@@ -806,7 +845,7 @@ func TestStatusCommand(t *testing.T) {
 
 	// Voice muted -> shows OFF; unknown speed 0 -> defaulted to 3.
 	store.settings["default"] = db.AppSettings{Voice: false}
-	handled, notice = s.handleTextCommand("default", &c, "status")
+	handled, notice = s.handleTextCommand(context.Background(), "default", &c, "status")
 	if !handled {
 		t.Fatalf("expected status to be handled as a local command")
 	}
